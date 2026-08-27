@@ -3,24 +3,269 @@ import subprocess
 import json
 import logging
 import sqlite3
-from datetime import datetime
-from fastapi import FastAPI, HTTPException, Depends, Header
-from fastapi.responses import JSONResponse
-from pydantic import BaseModel
-from typing import Optional, Dict, Any, List
-import asyncio
-from functools import lru_cache
 import hashlib
+import secrets
+import time
+import pyotp
+from datetime import datetime
+from enum import Enum
+from fastapi import FastAPI, HTTPException, Depends, Header
+from pydantic import BaseModel
+from typing import Optional, Dict, Any, List, Tuple
+import asyncio
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-# Initialize database
+# Database
 DATABASE = "/app/data/jarvis.db"
 os.makedirs(os.path.dirname(DATABASE), exist_ok=True)
 
+# ===== AUTH MODULE =====
+
+class Role(str, Enum):
+    ADMIN = "admin"
+    POWER_USER = "power_user"
+    USER = "user"
+    VIEWER = "viewer"
+
+class CommandLevel(str, Enum):
+    SAFE = "safe"
+    MODERATE = "moderate"
+    SENSITIVE = "sensitive"
+    CRITICAL = "critical"
+
+COMMAND_LEVELS = {
+    "list_files": CommandLevel.SAFE,
+    "show_files": CommandLevel.SAFE,
+    "show_directory": CommandLevel.SAFE,
+    "system_time": CommandLevel.SAFE,
+    "current_user": CommandLevel.SAFE,
+    "list_processes": CommandLevel.MODERATE,
+    "disk_space": CommandLevel.MODERATE,
+    "network_status": CommandLevel.MODERATE,
+    "environment_variables": CommandLevel.SENSITIVE,
+    "list_connections": CommandLevel.SENSITIVE,
+    "running_apps": CommandLevel.CRITICAL,
+    "ps": CommandLevel.CRITICAL,
+}
+
+ROLE_PERMISSIONS = {
+    Role.VIEWER: [CommandLevel.SAFE],
+    Role.USER: [CommandLevel.SAFE, CommandLevel.MODERATE],
+    Role.POWER_USER: [CommandLevel.SAFE, CommandLevel.MODERATE, CommandLevel.SENSITIVE],
+    Role.ADMIN: [CommandLevel.SAFE, CommandLevel.MODERATE, CommandLevel.SENSITIVE, CommandLevel.CRITICAL],
+}
+
+def init_auth_db():
+    """Initialize auth database"""
+    conn = sqlite3.connect(DATABASE)
+    cursor = conn.cursor()
+    
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS users (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            username TEXT UNIQUE NOT NULL,
+            password_hash TEXT NOT NULL,
+            role TEXT DEFAULT 'user',
+            otp_secret TEXT,
+            otp_enabled INTEGER DEFAULT 0,
+            created_at TEXT NOT NULL,
+            is_active INTEGER DEFAULT 1
+        )
+    """)
+    
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS audit_log (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER,
+            action TEXT NOT NULL,
+            command TEXT,
+            result TEXT,
+            timestamp TEXT NOT NULL
+        )
+    """)
+    
+    conn.commit()
+    conn.close()
+
+def hash_password(password: str) -> str:
+    salt = secrets.token_hex(16)
+    hashed = hashlib.pbkdf2_hmac('sha256', password.encode(), salt.encode(), 100000)
+    return f"{salt}${hashed.hex()}"
+
+def verify_password(password: str, hash_value: str) -> bool:
+    try:
+        salt, hashed = hash_value.split('$')
+        test_hash = hashlib.pbkdf2_hmac('sha256', password.encode(), salt.encode(), 100000)
+        return test_hash.hex() == hashed
+    except:
+        return False
+
+def create_user(username: str, password: str, role: Role) -> Tuple[bool, str]:
+    try:
+        conn = sqlite3.connect(DATABASE)
+        cursor = conn.cursor()
+        password_hash = hash_password(password)
+        otp_secret = pyotp.random_base32()
+        
+        cursor.execute("""
+            INSERT INTO users (username, password_hash, role, otp_secret, created_at)
+            VALUES (?, ?, ?, ?, ?)
+        """, (username, password_hash, role.value, otp_secret, datetime.utcnow().isoformat()))
+        
+        conn.commit()
+        user_id = cursor.lastrowid
+        conn.close()
+        return True, f"User created (ID: {user_id}). OTP Secret: {otp_secret}"
+    except sqlite3.IntegrityError:
+        return False, f"User '{username}' already exists"
+    except Exception as e:
+        return False, str(e)
+
+def authenticate_user(username: str, password: str) -> Optional[Dict]:
+    try:
+        conn = sqlite3.connect(DATABASE)
+        cursor = conn.cursor()
+        cursor.execute("SELECT id, username, role, otp_enabled, otp_secret, password_hash, is_active FROM users WHERE username = ?", (username,))
+        result = cursor.fetchone()
+        conn.close()
+        
+        if not result:
+            return None
+        
+        user_id, user, role, otp_enabled, otp_secret, password_hash, is_active = result
+        
+        if not is_active or not verify_password(password, password_hash):
+            return None
+        
+        return {
+            "id": user_id,
+            "username": user,
+            "role": role,
+            "otp_enabled": bool(otp_enabled),
+            "otp_secret": otp_secret
+        }
+    except:
+        return None
+
+def enable_otp(user_id: int) -> Tuple[bool, str]:
+    try:
+        conn = sqlite3.connect(DATABASE)
+        cursor = conn.cursor()
+        cursor.execute("SELECT otp_secret FROM users WHERE id = ?", (user_id,))
+        result = cursor.fetchone()
+        
+        if not result:
+            return False, "User not found"
+        
+        otp_secret = result[0]
+        cursor.execute("UPDATE users SET otp_enabled = 1 WHERE id = ?", (user_id,))
+        conn.commit()
+        conn.close()
+        
+        totp = pyotp.TOTP(otp_secret)
+        qr_uri = totp.provisioning_uri(name=f"jarvis-{user_id}", issuer_name="Jarvis")
+        return True, f"OTP enabled. QR: {qr_uri}"
+    except Exception as e:
+        return False, str(e)
+
+def verify_otp(user_id: int, otp_code: str) -> Tuple[bool, str]:
+    try:
+        conn = sqlite3.connect(DATABASE)
+        cursor = conn.cursor()
+        cursor.execute("SELECT otp_secret, otp_enabled FROM users WHERE id = ?", (user_id,))
+        result = cursor.fetchone()
+        conn.close()
+        
+        if not result:
+            return False, "User not found"
+        
+        otp_secret, otp_enabled = result
+        if not otp_enabled:
+            return False, "OTP not enabled"
+        
+        totp = pyotp.TOTP(otp_secret)
+        if totp.verify(otp_code, valid_window=1):
+            return True, "OTP verified"
+        return False, "Invalid OTP"
+    except Exception as e:
+        return False, str(e)
+
+def can_execute_command(user_id: int, intent: str, otp_code: Optional[str] = None) -> Tuple[bool, str]:
+    try:
+        conn = sqlite3.connect(DATABASE)
+        cursor = conn.cursor()
+        cursor.execute("SELECT role, otp_enabled FROM users WHERE id = ?", (user_id,))
+        result = cursor.fetchone()
+        conn.close()
+        
+        if not result:
+            return False, "User not found"
+        
+        role_str, otp_enabled = result
+        role = Role(role_str)
+        command_level = COMMAND_LEVELS.get(intent, CommandLevel.MODERATE)
+        allowed_levels = ROLE_PERMISSIONS.get(role, [])
+        
+        if command_level not in allowed_levels:
+            return False, f"Role '{role.value}' cannot execute '{command_level.value}' command"
+        
+        if command_level == CommandLevel.CRITICAL:
+            if not otp_code:
+                return False, "OTP required for critical commands"
+            otp_valid, msg = verify_otp(user_id, otp_code)
+            if not otp_valid:
+                return False, f"OTP failed: {msg}"
+        
+        return True, "Permission granted"
+    except Exception as e:
+        return False, str(e)
+
+def log_audit(user_id: int, action: str, command: Optional[str] = None, result: Optional[str] = None):
+    try:
+        conn = sqlite3.connect(DATABASE)
+        cursor = conn.cursor()
+        cursor.execute("""
+            INSERT INTO audit_log (user_id, action, command, result, timestamp)
+            VALUES (?, ?, ?, ?, ?)
+        """, (user_id, action, command, result, datetime.utcnow().isoformat()))
+        conn.commit()
+        conn.close()
+    except:
+        pass
+
+def get_user_permissions(user_id: int) -> Dict:
+    try:
+        conn = sqlite3.connect(DATABASE)
+        cursor = conn.cursor()
+        cursor.execute("SELECT role FROM users WHERE id = ?", (user_id,))
+        result = cursor.fetchone()
+        conn.close()
+        
+        if not result:
+            return {}
+        
+        role = Role(result[0])
+        allowed_levels = ROLE_PERMISSIONS.get(role, [])
+        allowed_commands = [cmd for cmd, level in COMMAND_LEVELS.items() if level in allowed_levels]
+        
+        return {
+            "role": role.value,
+            "allowed_levels": [level.value for level in allowed_levels],
+            "allowed_commands": allowed_commands,
+            "total": len(allowed_commands)
+        }
+    except:
+        return {}
+
+init_auth_db()
+
+# ===== MAIN APP =====
+
+API_KEY = os.getenv("JARVIS_API_KEY", "jarvis-default-key-change-in-production")
+
 def init_db():
-    """Initialize SQLite database for command history"""
     conn = sqlite3.connect(DATABASE)
     cursor = conn.cursor()
     cursor.execute("""
@@ -39,339 +284,161 @@ def init_db():
 
 init_db()
 
-# API Key Authentication
-API_KEY = os.getenv("JARVIS_API_KEY", "jarvis-default-key-change-in-production")
-
 def verify_api_key(x_api_key: str = Header(None)):
-    """Verify API key from header"""
-    if x_api_key is None:
-        raise HTTPException(status_code=401, detail="API key required (X-API-Key header)")
-    if x_api_key != API_KEY:
-        raise HTTPException(status_code=403, detail="Invalid API key")
+    if x_api_key is None or x_api_key != API_KEY:
+        raise HTTPException(status_code=401, detail="Invalid API key")
     return x_api_key
 
+def verify_user_session(authorization: str = Header(None)) -> Dict:
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="Bearer token required")
+    try:
+        token = authorization.split(" ")[1]
+        user_id = int(token)
+        return {"user_id": user_id}
+    except:
+        raise HTTPException(status_code=401, detail="Invalid token")
+
 # Pydantic Models
-class Command(BaseModel):
-    command: str
-    args: Optional[list] = []
-    timeout: Optional[int] = 30
+class LoginRequest(BaseModel):
+    username: str
+    password: str
+
+class CreateUserRequest(BaseModel):
+    username: str
+    password: str
+    role: str = "user"
 
 class NLPRequest(BaseModel):
     intent: str
     description: str
+    otp_code: Optional[str] = None
 
-class CommandResponse(BaseModel):
-    success: bool
-    output: str
-    error: Optional[str] = None
-    exit_code: int
-    timestamp: str
-    command_id: int
-
-class HistoryEntry(BaseModel):
-    id: int
-    timestamp: str
+class Command(BaseModel):
     command: str
-    exit_code: int
-    user_input: Optional[str] = None
+    timeout: Optional[int] = 30
 
-# Command Whitelist - Expanded
-SAFE_COMMANDS = {
-    # System info
-    "dir", "ls", "echo", "pwd", "whoami", "date", "calc", "powershell", "cmd",
-    # File operations
-    "cat", "type", "copy", "cp", "move", "mv", "del", "rm", "mkdir", "rmdir",
-    # Network
-    "ping", "ipconfig", "ifconfig", "netstat", "tracert", "traceroute",
-    # Process
-    "tasklist", "ps", "taskkill", "kill",
-    # Disk
-    "diskutil", "df", "du",
-    # Search
-    "findstr", "find", "grep",
-    # Archive
-    "tar", "zip", "unzip",
-    # Text processing
-    "sort", "wc", "head", "tail"
-}
-
-# Intent-to-Command mapping (NLP)
+# Intent Map
 INTENT_MAP = {
-    # System Info
     "list_files": "dir",
+    "show_files": "dir",
     "show_directory": "pwd",
     "current_user": "whoami",
     "system_time": "date",
-    "system_info": "systeminfo",
-    "os_version": "ver",
-    
-    # Network
-    "network_status": "ipconfig",
-    "check_network": "ping 8.8.8.8",
-    "ping_google": "ping 8.8.8.8",
-    "list_connections": "netstat -an",
-    "trace_route": "tracert 8.8.8.8",
-    "dns_lookup": "ipconfig /all",
-    "network_interfaces": "ipconfig /all",
-    
-    # Disk & Storage
     "disk_space": "df -h",
-    "disk_usage": "diskutil list",
-    "free_space": "df -h",
-    "storage_info": "df -h",
-    "check_disk": "df -h",
-    
-    # Processes
+    "network_status": "ipconfig",
     "list_processes": "tasklist",
     "show_tasks": "tasklist",
+    "environment_variables": "set",
+    "list_connections": "netstat -an",
     "running_apps": "tasklist",
     "ps": "tasklist",
-    "process_list": "tasklist",
-    
-    # Files
-    "show_files": "dir",
-    "list_all": "dir /A",
-    "find_file": "dir",
-    "search_files": "dir",
-    "file_list": "dir",
-    
-    # Time
-    "what_time": "date",
-    "current_time": "date",
-    "date_now": "date",
-    "show_time": "date",
-    
-    # Environment
-    "environment_variables": "set",
-    "show_env": "set",
-    "list_env": "set",
-    "env_vars": "set",
-    
-    # Echo/Test
-    "echo_test": "echo Jarvis is online",
-    "test_connection": "echo OK",
-    "health_test": "echo alive",
-    
-    # Help
-    "help": "echo Available intents: list_files, current_user, network_status, list_processes, disk_space, system_time",
-    "show_help": "echo Available intents: list_files, current_user, network_status, list_processes, disk_space, system_time",
-    "available_commands": "echo Available intents: list_files, current_user, network_status, list_processes, disk_space, system_time"
 }
 
-app = FastAPI(title="Jarvis - Computer Control Agent", version="2.0.0")
+app = FastAPI(title="Jarvis Secure", version="2.2.0")
 
 def log_command(command: str, exit_code: int, output: str, error: str, user_input: str = None):
-    """Log command to database"""
     try:
         conn = sqlite3.connect(DATABASE)
         cursor = conn.cursor()
         cursor.execute("""
             INSERT INTO command_history (timestamp, command, exit_code, output, error, user_input)
             VALUES (?, ?, ?, ?, ?, ?)
-        """, (
-            datetime.utcnow().isoformat(),
-            command,
-            exit_code,
-            output[:500],  # Truncate output
-            error[:500],
-            user_input
-        ))
+        """, (datetime.utcnow().isoformat(), command, exit_code, output[:500], error[:500], user_input))
         conn.commit()
         command_id = cursor.lastrowid
         conn.close()
         return command_id
-    except Exception as e:
-        logger.error(f"Failed to log command: {str(e)}")
+    except:
         return None
 
-@app.on_event("startup")
-async def startup():
-    """Startup event"""
-    logger.info(f"Jarvis Agent v2.1.0 starting up with {len(INTENT_MAP)} intents")
+# ===== ENDPOINTS =====
 
-@app.get("/health")
-async def health_check():
-    """Health check endpoint"""
-    return {
-        "status": "healthy",
-        "agent": "jarvis",
-        "version": "2.1.0",
-        "intents_loaded": len(INTENT_MAP),
-        "timestamp": datetime.utcnow().isoformat()
-    }
-
-@app.post("/execute")
-async def execute_command(cmd: Command, api_key: str = Depends(verify_api_key)) -> CommandResponse:
-    """Execute a system command safely"""
+@app.post("/auth/register")
+async def register_user(req: CreateUserRequest):
     try:
-        command_name = cmd.command.split()[0].lower()
-        
-        if command_name not in SAFE_COMMANDS:
-            raise HTTPException(
-                status_code=403,
-                detail=f"Command '{command_name}' is not whitelisted. Allowed: {', '.join(sorted(SAFE_COMMANDS)[:10])}..."
-            )
-        
-        result = await asyncio.to_thread(
-            subprocess.run,
-            cmd.command,
-            shell=True,
-            capture_output=True,
-            text=True,
-            timeout=cmd.timeout
-        )
-        
-        timestamp = datetime.utcnow().isoformat()
-        command_id = log_command(cmd.command, result.returncode, result.stdout, result.stderr)
-        
-        return CommandResponse(
-            success=result.returncode == 0,
-            output=result.stdout,
-            error=result.stderr if result.returncode != 0 else None,
-            exit_code=result.returncode,
-            timestamp=timestamp,
-            command_id=command_id or 0
-        )
-    
-    except subprocess.TimeoutExpired:
-        raise HTTPException(status_code=408, detail="Command execution timed out")
-    except Exception as e:
-        logger.error(f"Command execution failed: {str(e)}")
-        raise HTTPException(status_code=500, detail=str(e))
+        role = Role(req.role.lower())
+    except:
+        raise HTTPException(status_code=400, detail=f"Invalid role")
+    success, msg = create_user(req.username, req.password, role)
+    if not success:
+        raise HTTPException(status_code=400, detail=msg)
+    return {"success": True, "message": msg}
+
+@app.post("/auth/login")
+async def login(req: LoginRequest):
+    user = authenticate_user(req.username, req.password)
+    if not user:
+        raise HTTPException(status_code=401, detail="Invalid credentials")
+    log_audit(user['id'], "LOGIN")
+    return {"success": True, "token": str(user['id']), "username": user['username'], "role": user['role']}
+
+@app.post("/auth/otp/enable")
+async def enable_otp_endpoint(user_data: Dict = Depends(verify_user_session)):
+    success, msg = enable_otp(user_data['user_id'])
+    if not success:
+        raise HTTPException(status_code=400, detail=msg)
+    log_audit(user_data['user_id'], "OTP_ENABLED")
+    return {"success": True, "message": msg}
+
+@app.get("/auth/permissions")
+async def get_permissions(user_data: Dict = Depends(verify_user_session)):
+    perms = get_user_permissions(user_data['user_id'])
+    return {"success": True, "permissions": perms}
 
 @app.post("/nlp/intent")
-async def process_nlp_intent(req: NLPRequest, api_key: str = Depends(verify_api_key)):
-    """Convert natural language intent to command with fuzzy matching"""
+async def execute_intent(req: NLPRequest, user_data: Dict = Depends(verify_user_session)):
     intent = req.intent.lower().strip()
+    user_id = user_data['user_id']
     
-    # Exact match first
-    if intent in INTENT_MAP:
-        command = INTENT_MAP[intent]
-    else:
-        # Fuzzy matching for typos/variations
-        best_match = None
-        best_score = 0
-        for key in INTENT_MAP.keys():
-            score = sum(1 for a, b in zip(intent, key) if a == b) / max(len(intent), len(key))
-            if score > best_score and score > 0.6:  # 60% match threshold
-                best_score = score
-                best_match = key
-        
-        if best_match:
-            intent = best_match
-            command = INTENT_MAP[intent]
-        else:
-            available_intents = sorted(list(INTENT_MAP.keys()))
-            raise HTTPException(
-                status_code=400,
-                detail=f"Unknown intent '{req.intent}'. Available: {available_intents[:15]}... (Total: {len(available_intents)})"
-            )
+    if intent not in INTENT_MAP:
+        raise HTTPException(status_code=400, detail=f"Unknown intent: {intent}")
+    
+    can_exec, msg = can_execute_command(user_id, intent, req.otp_code)
+    if not can_exec:
+        log_audit(user_id, "PERMISSION_DENIED", intent, msg)
+        raise HTTPException(status_code=403, detail=msg)
     
     try:
         result = await asyncio.to_thread(
             subprocess.run,
-            command,
+            INTENT_MAP[intent],
             shell=True,
             capture_output=True,
             text=True,
             timeout=30
         )
-        
-        timestamp = datetime.utcnow().isoformat()
-        command_id = log_command(command, result.returncode, result.stdout, result.stderr, req.description)
+        command_id = log_command(INTENT_MAP[intent], result.returncode, result.stdout, result.stderr, req.description)
+        log_audit(user_id, "COMMAND_EXECUTED", intent, "OK" if result.returncode == 0 else "FAILED")
         
         return {
             "success": result.returncode == 0,
             "intent": intent,
-            "executed_command": command,
-            "output": result.stdout[:1000],  # Limit output
-            "error": result.stderr[:1000] if result.returncode != 0 else None,
-            "timestamp": timestamp,
+            "output": result.stdout[:1000],
+            "error": result.stderr[:500] if result.returncode != 0 else None,
             "command_id": command_id or 0
         }
     except Exception as e:
+        log_audit(user_id, "COMMAND_FAILED", intent, str(e))
         raise HTTPException(status_code=500, detail=str(e))
 
-@app.get("/history")
-async def get_command_history(limit: int = 10, api_key: str = Depends(verify_api_key)) -> List[HistoryEntry]:
-    """Retrieve command execution history"""
-    try:
-        conn = sqlite3.connect(DATABASE)
-        conn.row_factory = sqlite3.Row
-        cursor = conn.cursor()
-        cursor.execute("""
-            SELECT id, timestamp, command, exit_code, user_input
-            FROM command_history
-            ORDER BY id DESC
-            LIMIT ?
-        """, (limit,))
-        rows = cursor.fetchall()
-        conn.close()
-        
-        return [HistoryEntry(
-            id=row['id'],
-            timestamp=row['timestamp'],
-            command=row['command'],
-            exit_code=row['exit_code'],
-            user_input=row['user_input']
-        ) for row in rows]
-    except Exception as e:
-        logger.error(f"Failed to retrieve history: {str(e)}")
-        raise HTTPException(status_code=500, detail=str(e))
-
-@app.get("/system-info")
-async def get_system_info(api_key: str = Depends(verify_api_key)) -> Dict[str, Any]:
-    """Get system information"""
-    try:
-        return {
-            "os": os.name,
-            "hostname": os.environ.get("COMPUTERNAME", os.environ.get("HOSTNAME", "unknown")),
-            "user": os.environ.get("USERNAME", os.environ.get("USER", "unknown")),
-            "timestamp": datetime.utcnow().isoformat()
-        }
-    except Exception as e:
-        logger.error(f"Failed to get system info: {str(e)}")
-        return {"error": str(e)}
-
-@app.get("/intents")
-async def list_all_intents(api_key: str = Depends(verify_api_key)):
-    """List all available intents and their mapped commands"""
-    intents_by_category = {}
-    categories = {
-        "System": ["system_time", "system_info", "os_version", "current_user", "show_directory", "environment_variables"],
-        "Files": ["list_files", "show_files", "list_all", "find_file", "search_files", "file_list"],
-        "Network": ["network_status", "check_network", "ping_google", "list_connections", "trace_route", "dns_lookup", "network_interfaces"],
-        "Storage": ["disk_space", "disk_usage", "free_space", "storage_info", "check_disk"],
-        "Processes": ["list_processes", "show_tasks", "running_apps", "ps", "process_list"],
-        "Time": ["what_time", "current_time", "date_now", "show_time", "system_time"],
-        "Testing": ["echo_test", "test_connection", "health_test", "help", "show_help", "available_commands"]
-    }
-    
-    for category, intents in categories.items():
-        intents_by_category[category] = {
-            intent: INTENT_MAP.get(intent, "N/A") for intent in intents if intent in INTENT_MAP
-        }
-    
-    return {
-        "total_intents": len(INTENT_MAP),
-        "intents_by_category": intents_by_category
-    }
+@app.get("/health")
+async def health():
+    return {"status": "healthy", "agent": "jarvis", "version": "2.2.0"}
 
 @app.get("/")
 async def root():
-    """Welcome endpoint"""
     return {
-        "agent": "Jarvis v2.1.0",
-        "status": "online",
-        "description": "Computer control agent with 40+ intents, command execution, NLP intent processing, and command history",
+        "agent": "Jarvis v2.2.0 (Secure)",
+        "auth": "Role-based + OTP",
         "endpoints": {
-            "health": "/health (GET)",
-            "execute": "/execute (POST, requires X-API-Key)",
-            "nlp_intent": "/nlp/intent (POST, requires X-API-Key)",
-            "intents": "/intents (GET, requires X-API-Key) - list all available intents",
-            "history": "/history (GET, requires X-API-Key)",
-            "system_info": "/system-info (GET, requires X-API-Key)",
-            "docs": "/docs (Swagger UI)"
+            "register": "/auth/register (POST)",
+            "login": "/auth/login (POST)",
+            "otp_enable": "/auth/otp/enable (POST + Bearer)",
+            "permissions": "/auth/permissions (GET + Bearer)",
+            "execute": "/nlp/intent (POST + Bearer)",
+            "health": "/health",
+            "docs": "/docs"
         }
     }
 
